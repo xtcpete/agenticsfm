@@ -1267,6 +1267,17 @@ Where the on and off grow logs first diverge (script `vlm/onoff_diverge.py`, ses
   grow took 576 s vs 600 s.
 - Not yet checked end to end: the final refinement (bitwise repeatable offline) and FullTrailerPark. Both ran out
   of GPU memory in r2 when the other user's job came back. r3 reruns them.
+- r3, SingleZone s01, end to end (GPU 4 vs GPU 5): every artifact id is the same, including the final refinement
+  (`optimize_gpu` cd0a2ad449). All 25 log events match in full; all 175 poses and all 93,821 points of the refined
+  model are bitwise equal.
+- r3, FullTrailerPark s01, end to end (GPU 4 vs GPU 6): every artifact id is the same, including `optimize_gpu`
+  50989e549f. All 131 log events match in full. Both models are bitwise equal: the main model (390 images,
+  207,168 points grown, 186,075 refined) and the second model (48 images). auc_all@3/10/30 34.1/60.2/70.3 in both.
+  - Copy B needed three attempts: another user's job filled GPU 5 and then GPU 6 during the first two (out of GPU
+    memory). The run that ran out of memory left a grown model without its second model in B's cache; it was moved to
+    `outputs/repeat/r1/B_failed_oom_r3` and recomputed.
+- **Runs now repeat exactly (VLM off):** same inputs give the same model, bit for bit, across GPUs, on a small and a
+  large scene, from matching through the final refinement. Not tested: with the VLM on (vLLM batching may vary).
 
 **Turn benchmark** (session scratchpad `vlm/harvest_turns.py`, `vlm/replay_turns.py`).
 
@@ -1290,3 +1301,130 @@ Where the on and off grow logs first diverge (script `vlm/onoff_diverge.py`, ses
   the question. A replay moves scores by 1-3, so a case near the threshold flips between runs.
 - Not changed. The next lever would be the photo choice (more cameras when the score is near 0). It can only be
   tested in full runs, and those are only meaningful once runs repeat.
+
+### Step 46 (2026-11-25, offline): a scene brief and a landmark check, scored against GT
+
+These are two candidate VLM tools for a plan / examine / revise loop.
+
+- **Setup.** Both were tested offline on cached grown models: the g5on test runs, g3 ETH3D dev, and g3_vlm_dev PTZ A08. They used the local vLLM only, with no tool GPU.
+- **Scripts.** Session scratchpad `landmark/`: `gt_survey.py`, `bench_places.py`, `bench_pairs.py`, `eval_places.py`, `eval_pairs.py`, `analyze.py`, `analyze2.py`.
+- **GT, offline only.**
+  - GT covisibility = shared GT tracks / the smaller track count. WRIVA uses GLUEMAP `sparse_triangulated/0`, which has the same poses as the GT. ETH3D uses its own GT points.
+  - Misplaced = off by more than 20 deg or more than 10 % of the scene radius, after a robust alignment.
+
+**1a, scene brief.**
+
+- **Method.**
+  - Photos go in match-graph order, 16 per call at 640 px, together with a sheet of one photo per known place.
+  - The VLM assigns each photo to a place (one facade, wall, or side of a yard or street) or opens a new one. It also lists places that look alike.
+  - Over 12 scenes it found 3–49 places and assigned 99–100 % of the photos.
+- **Places are coherent but coarse.** Of the pairs in the same place, 31–84 % are GT-covisible (21 % on bridge).
+- **The lookalike warnings carry no signal.** Take the strongly matched pairs that fall in different places. True lookalikes (GT covisibility 0) are no more likely to sit in a warned place pair than truly overlapping pairs are (FullTrailerPark: 0.20 vs 0.53).
+- **As a filter on pairs with at least 50 inliers**, the inlier count alone separates true pairs from lookalikes at AUC 0.92 (mean of 12 scenes). Same place adds little within inlier tertiles (0.56).
+- **The hard band.** These are lookalike pairs with at least the median inlier count of the scene's true pairs, so the inlier count cannot separate them. Here the place labels still do on all 7 WRIVA scenes:
+
+| hard band (inliers >= median of true pairs) | true pairs: same place | lookalike pairs: same place |
+|---|---|---|
+| TwoZones | 0.89 (2056) | 0.17 (6) |
+| VaryingAltitudes A01 s00 | 0.79 (1699) | 0.57 (94) |
+| VaryingAltitudes A01 s01 | 0.75 (1391) | 0.35 (52) |
+| MultiZone s00 | 0.67 (1300) | 0.00 (12) |
+| SmartCampus s00 | 0.63 (615) | 0.14 (133) |
+| FullTrailerPark s02 | 0.69 (2378) | 0.26 (140) |
+| SingleZone s00 | 0.48 (1763) | 0.30 (230) |
+| exhibition_hall (ETH3D; the other ETH3D scenes have 0–1) | 0.55 (377) | 0.86 (7) |
+
+- **The hard band in practice.**
+  - The likelihood ratio is about 1.5–5, so a place label is a soft prior, not a filter. Dropping the cross-place pairs would also drop 11–52 % of the true hard-band pairs.
+  - SingleZone has 230 such lookalike pairs and no misplaced camera, so growth already copes with many of them.
+- **As a per-camera fold detector, places are not reliable.**
+  - The score is the share of a camera's model neighbours (frustum overlap >= 0.2) that sit in another place.
+  - It gives AUC 0.64 (mean of the 8 scenes with misplaced cameras).
+  - The best match statistic, the share of a camera's strongly matched partners that the model puts elsewhere, gives 0.62. The two combined give 0.66.
+  - Per scene the score ranges from 0.48 to 0.91 (TwoZones). On A01 s01 the combined score drops to 0.41.
+
+**1b, landmark check.**
+
+- **Method.**
+  - A probe is a camera with a strongly matched partner that the model puts elsewhere (at least 50 inliers, frustum overlap below 0.05). Each scene gets up to 12 misplaced and 12 correct probes.
+  - The VLM lists the probe's details (`anchor_details`). For up to 4 far and 4 near partners it then counts how many of those details it finds (`anchor_check`).
+  - 17 scenes, about 95 calls per scene.
+- **Pairwise, the counts follow GT, but inlier counts do better.**
+
+| AUC on the same pairs | VLM details found | inlier count |
+|---|---|---|
+| far partners (mean of 10 scenes) | 0.74 | 0.90 |
+| near partners (mean of 11 scenes) | 0.71 | 0.77 |
+
+  Within inlier tertiles the detail counts still give 0.69, so they carry some information the inlier count does not.
+- **Per camera (is the probe misplaced?):** VLM 0.59 vs inlier counts 0.64, over 204 probes.
+  - A contradiction shows that two cameras disagree, not which one is wrong.
+  - In these scenes the folds cover up to half the model (A01 s01: 156 of 271 cameras; TwoZones: 98 of 198). So the "wrong side" is often the majority.
+
+**Conclusion.**
+
+- Neither tool finds folds. Per pair and per camera, neither beats the match graph.
+- Worth testing from 1a:
+  - Place labels as a soft prior on hard-band pairs, in the choice of anchors and candidates.
+  - Place labels to choose which photos the anchoring check sees, since step 45 traced its misses to the photo choice.
+- Dropped: the lookalike warnings and the per-pair detail check.
+- The block-level anchoring decision (step 41, step 45) remains the only use of the VLM shown to help.
+
+**Zoom tool for the anchoring check (offline, the 16 turn decisions of step 45).** Scripts: session scratchpad `vlm/replay_zoom.py` and `vlm/eval_zoom.py`.
+
+The base check shows partner photos at 1024 px. The originals are 1920 px wide on WRIVA and 6200 px on ETH3D. Three variants:
+
+- **tiles:** each photo is shown whole and as four overlapping full-resolution quarters.
+- **zoom:** the VLM may answer "zoom" with a photo and a box, and gets a full-resolution close-up of it in a second call.
+- **relist:** the details are listed from the block photo shown whole plus its quarters, then checked as in tiles.
+
+| variant | right turns (8) | wrong turns (8) | applied at >= 2: right / wrong | margin per camera (vs base, 95 % CI) | calls |
+|---|---|---|---|---|---|
+| base (1024 px) | 4, 1, 3, 1, 10, 5, 9, 13 | -5, -5, -1, -3, -1, -10, -2, -3 | 6 / 0 | +1.21 | 126 |
+| logged run (replay noise) | | | 5 / 0 | +1.11 (-0.10 [-0.24, +0.06]) | |
+| tiles | 3, -1, -1, 0, 9, 4, 4, 13 | -9, -4, 0, -4, 2, -13, 3, -3 | 5 / 2 | +0.94 (-0.27 [-0.60, +0.06]) | 126 |
+| relist | 2, -1, 1, 8, 8, 3, 0, 15 | -8, -4, 3, -5, -1, -9, -4, -2 | 5 / 1 | +1.05 (-0.16 [-0.54, +0.21]) | 126 |
+| zoom | 0, 2, -2, 1, 9, 5, 2, 13 | -11, 0, -1, -1, -2, -7, -3, -4 | 5 / 0 | +0.95 (-0.26 [-0.56, +0.05]) | 175 (87 close-ups) |
+
+The margin per camera is the number of details found at the true pose minus the number found at the lookalike pose.
+
+- **No variant helps.** More pixels raise the count at both poses: by about 0.3 at the true pose and 0.5–0.6 at the lookalike pose. So the margin shrinks in all three variants and on both datasets.
+  - tiles would apply 2 wrong turns, and relist 1.
+  - zoom applies none, but it loses a right turn and costs 39 % more calls.
+- **Why:** the details are words, and words also match the lookalike ("two steel bins beside the arched door"). Seeing more of the photo gives more chances for such a match. At 1024 px, resolution is not what limits this check.
+- **The two misses of step 45 are not fixed.** Case 3 (MultiZone s00, g1b) reaches 2 with zoom only. Case 8 (old_computer, g5) reaches 8 with relist only. Both are within replay noise of the threshold.
+- **Next lever:** ask where, not whether. Geometry predicts where a detail of the block photo should appear in a partner photo under each pose (project the block's points inside the detail's box). Crop there and ask whether it is there. A lookalike copy elsewhere in the photo would then not count.
+- Not changed.
+
+**3D detail memory (offline, the 12 scenes of the 1b benchmark).** Scripts: session scratchpad `memory/` (`vocab.py`, `detect.py`, `memtest.py`, `eval_mem.py`, `diag.py`).
+
+The memory keeps one copy of each detail, in 3D, linked to the cameras that observe it:
+
+- **Words:** the VLM proposes 25 detectable phrases per scene from 8 photos spread over the model ("mp2 sign", "rusty conveyor belt"), plus a fixed list of 20 generic ones (door, sign, clock ...).
+- **Detection:** Grounding DINO-base on every registered image (2,980 images). It ran on CPU, because no GPU was free: about 65 min on 6 workers. SAM 3 on CPU took 210 s per image.
+- **Lifting:** each box takes the model's triangulated points inside it, front depth layer only.
+- **Merging:** boxes of the same phrase that share at least 2 tracks across images are one detail. Area-like ones (sidewalk, corridor) are dropped.
+  - Per scene this gives 75–620 details, 43–263 of them seen in at least 2 images.
+- **Check:** project the memory's details into a camera at its model pose. A detail counts only if the camera detects the same phrase at that spot, so the spatial layout is enforced by the projection.
+  - The score is an F1. With uniqueness weights, a phrase with k details in the memory weighs 1/k: the only clock counts more than one of ten doors.
+  - The loop check uses only the cameras registered before the probe.
+
+| check (166 probes, 79 misplaced) | AUC |
+|---|---|
+| matches (1b) | 0.64 |
+| VLM pair check (1b) | 0.57 |
+| memory, both word lists, uniqueness weights | 0.56 |
+| the same without weights | 0.55 |
+| VLM words only (153 probes) | 0.54 |
+| generic words only (73 probes; 1b on the same: VLM 0.60, matches 0.63) | 0.48 |
+| labels ignored (any box at the projection counts) | 0.39 |
+| memory from all other cameras, model pose vs the pose from the far partners (187 probes) | 0.45 |
+| oracle: the loop memory without GT-misplaced cameras (154 probes; matches 0.66, VLM 0.58 on the same) | 0.68 |
+
+- **Re-detection is the main limit.** With the oracle memory, a correctly placed camera re-detects a median of 33 % of the details expected in it (precision 0.61). A misplaced one re-detects 17 % (precision 0.50). The detector does not find the same object under the same phrase across views often enough.
+- **Contamination is the second limit.** Misplaced cameras make up 22 % of those registered before a misplaced probe, and 17 % before a correct one. Their details sit in the same wrong place and agree with the probe. Removing them (oracle) raises the AUC from 0.56 to 0.68.
+  - The loop has no way to remove them. This is the attribution problem of 1b in another form.
+- **Comparing two poses fails.** At the pose from its far partners, a misplaced probe scores higher than at its model pose in only 14–21 % of cases. Not diagnosed further.
+- **The words matter but add little.** Ignoring labels inverts the check, because misplaced probes have more expected details (median 15 vs 8) and so more chance hits. VLM words and generic words score about the same.
+- **Why text relations were not tried:** they would sit on top of the same detections, and the projection already enforces the layout, so they cannot exceed the oracle line.
+- **Not adopted.** Even with an oracle-clean memory the check only ties the match count. It is also not independent of the matches, because the details are lifted from model tracks.

@@ -142,11 +142,11 @@ contexts. The embeddings and completions (non-chat) endpoints are not enabled.
 
 ## Restarting (gochen only)
 
-The server runs in tmux session `0` on vgldgx01 from
+The server runs in tmux session `vlm` on vgldgx01 (since 2026-11-25; it was session `0`) from
 `/raid/home/gochen/cvpr_2027/agenticsfm/scripts/serve_vlm.sh` (`CUDA_VISIBLE_DEVICES=0,1,2,3`,
 `PORT=8000`, `HOST=0.0.0.0`). Loading takes about 5 minutes.
 
 ```bash
-tmux attach -t 0            # ctrl-b d to detach
+tmux attach -t vlm          # ctrl-b d to detach
 bash /raid/home/gochen/cvpr_2027/agenticsfm/scripts/serve_vlm.sh
 ```
